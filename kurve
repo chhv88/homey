@@ -1,0 +1,239 @@
+// HomeyScript – Lux_Kurve (CPU-optimeret)
+// - Cache af solhøjde pr. minut (SolarCache)
+// - Kun writes/tags ved ændring (writeIfChanged)
+// - Let formattering (ingen Intl ved hver linje)
+// - Bevarer: SP-cap, hygge-MO (dag→aften→nat), hysterese, læsbar log
+// - NYT: spEve & spNight pr. zone → “knæk” efter madlavning (enkelt og robust)
+
+(async () => {
+  'use strict';
+
+  // ===== KONFIG =====
+  const LAT = 55.6521, LON = 12.1429;
+
+  // kLuxPerPct kalibreret ud fra dine logs (opnåelig SP i skumring)
+  // Tilføjet spEve (aftensetpunkt) og spNight (natsetpunkt) for alle zoner.
+  const zones = [
+    //                 name       id                                      spBase spMin  spEve spNight eveningMaxMO nightMaxMO kLuxPerPct
+    { name:'Sove',    id:'308476c8-5a49-4342-adce-e28bd9103fb6',   spBase:100,   spMin:  8, spEve:  8, spNight:  5, eveningMaxMO: 55, nightMaxMO: 30, kLuxPerPct:0.17 },
+    { name:'Stue',    id:'1eb2f5fc-f11f-4639-a5a1-92e5c67f2669',   spBase: 75,   spMin: 12, spEve: 12, spNight:  8, eveningMaxMO: 68, nightMaxMO: 40, kLuxPerPct:0.25 },
+    { name:'StueAbe', id:'1eb2f5fc-f11f-4639-a5a1-92e5c67f2669',   spBase: 70,   spMin: 10, spEve: 10, spNight:  6, eveningMaxMO: 57, nightMaxMO: 33, kLuxPerPct:0.26 },
+    { name:'Køkken',  id:'de0465ef-6d8b-4a1f-97d8-100d1a6a3c78',   spBase:100,   spMin: 25, spEve: 36, spNight: 5, eveningMaxMO: 75, nightMaxMO: 45, kLuxPerPct:0.21 },
+    { name:'Kontor',  id:'1e2b3034-5dd7-4560-81c5-cfad5c71433c',   spBase: 65,   spMin: 10, spEve: 12, spNight:  8, eveningMaxMO: 58, nightMaxMO: 32, kLuxPerPct:0.18 }
+  ];
+
+  // Sol/kurve
+  const NIGHT_ELEV = -12, LOW_ELEV = 6, DAY_ELEV = 45;
+  // “Knæk” mellem aften og nat for setpunkt (enkelt, men effektivt)
+  const EVE_TO_NIGHT_ELEV = -6; // ≥ -6° = aften (madlavning), < -6° = nat (hygge)
+
+  // Filtre / glatning / hysterese
+  const LUX_IIR = 0.35;
+  const HYST_LX_MIN = 2;
+  const HYST_LX_PC  = 0.06;       // % af SP
+  const TAU_SP = 120, TAU_CCT = 60;
+  const RL_SP  = 8,   RL_CCT  = 60;
+
+  // ===== Hjælpere =====
+  const clamp = (v,a,b)=>v<a?a:(v>b?b:v);
+  const safeNum = v => Number.isFinite(+v) ? +v : 0;
+  const pad2 = n => (n<10?'0':'')+n;
+  const safeGet = async k => { try { return await global.get(k); } catch { return undefined; } };
+  const safeSet = async (k,v) => { try { await global.set(k,v); } catch {} };
+  const safeTag = async (k,v) => { try { await tag(k,v); } catch {} };
+
+  const fmt2 = (x)=> (Math.round(x*100)/100).toFixed(2).replace('.', ','); // DK-komma
+
+  async function writeIfChanged(key, val, prev, eps=0) {
+    // nums: abs-diff > eps → skriv; bool: ulighed → skriv
+    if (typeof val === 'number') {
+      if (!Number.isFinite(prev) || Math.abs(val - prev) > eps) { await safeSet(key,val); await safeTag(key,val); }
+    } else {
+      if (val !== prev) { await safeSet(key,val); await safeTag(key,val); }
+    }
+  }
+
+  // Lokal tid (let)
+  let tz = 'Europe/Copenhagen';
+  try { tz = (await Homey.system.getInfo()).timezone || tz; } catch {}
+  const nowLocal = new Date();
+  const HH = pad2(nowLocal.getHours()), MM = pad2(nowLocal.getMinutes()), SS = pad2(nowLocal.getSeconds());
+  const clock = `${HH}.${MM}.${SS}`;
+
+  // === Solar elevation (cache pr. MINUT) ===
+  const DEG = Math.PI/180, RAD = 180/Math.PI, norm360 = x => ((x%360)+360)%360;
+  function solarElevationNOAA(dateUTC, lat, lon) {
+    const JD = dateUTC.getTime()/86400000 + 2440587.5;
+    const T = (JD - 2451545.0)/36525;
+    const L0 = norm360(280.46646 + 36000.76983*T + 0.0003032*T*T);
+    const M  = norm360(357.52911 + 35999.05029*T - 0.0001537*T*T);
+    const e  = 0.016708634 - 0.000042037*T - 0.0000001267*T*T;
+    const C  = (1.914602 - 0.004817*T - 0.000014*T*T)*Math.sin(M*DEG)
+             + (0.019993 - 0.000101*T)*Math.sin(2*M*DEG)
+             + 0.000289*Math.sin(3*M*DEG);
+    const trueLon = L0 + C;
+    const omega = 125.04 - 1934.136*T;
+    const lambda = trueLon - 0.00569 - 0.00478*Math.sin(omega*DEG);
+    const eps0 = 23 + 26/60 + 21.448/3600
+               - (46.8150/3600)*T - (0.00059/3600)*T*T + (0.001813/3600)*T*T*T;
+    const eps = eps0 + 0.00256*Math.cos(omega*DEG);
+    const decl = Math.asin(Math.sin(eps*DEG)*Math.sin(lambda*DEG));
+    const minutesUTC = dateUTC.getUTCHours()*60 + dateUTC.getUTCMinutes() + dateUTC.getUTCSeconds()/60;
+    const y2 = Math.tan((eps*DEG)/2); const y2sq = y2*y2;
+    const EoT = 4*RAD*( y2sq*Math.sin(2*L0*DEG) - 2*e*Math.sin(M*DEG)
+      + 4*e*y2sq*Math.sin(M*DEG)*Math.cos(2*L0*DEG)
+      - 0.5*y2sq*y2sq*Math.sin(4*L0*DEG) - 1.25*e*e*Math.sin(2*M*DEG) );
+    const Tst = (minutesUTC + EoT + 4*LON) % 1440;
+    let HAng = Tst/4 - 180; if (HAng < -180) HAng += 360;
+    const phi = LAT*DEG;
+    const cosZ = Math.sin(phi)*Math.sin(decl) + Math.cos(phi)*Math.cos(decl)*Math.cos(HAng*DEG);
+    const zenith = Math.acos(Math.min(1, Math.max(-1, cosZ)));
+    return 90 - zenith*RAD;
+  }
+
+  const nowUTC = new Date();
+  const minuteKey = Math.floor(nowUTC.getTime()/60000); // unik pr. minut
+  let solarCache = await safeGet('SolarCache'); // {min, elevNow, elevEarlier, isRising, nDay}
+  let elevNow, elevEarlier, isRising, nDay;
+  if (solarCache && solarCache.min === minuteKey) {
+    ({ elevNow, elevEarlier, isRising, nDay } = solarCache);
+  } else {
+    elevNow     = solarElevationNOAA(nowUTC, LAT, LON);
+    elevEarlier = solarElevationNOAA(new Date(nowUTC.getTime() - 10*60*1000), LAT, LON);
+    isRising    = elevNow > elevEarlier;
+    nDay        = clamp((elevNow - LOW_ELEV)/(DAY_ELEV - LOW_ELEV), 0, 1);
+    solarCache  = { min: minuteKey, elevNow, elevEarlier, isRising, nDay };
+    await safeSet('SolarCache', solarCache);
+  }
+
+  // Tidsdelta til glatning (dt)
+  const nowTs = (Date.now()/1000)|0;
+  const lastTs = safeNum(await safeGet('LastRunTs'));
+  const dt = clamp(nowTs - (lastTs || nowTs), 1, 300);
+  const smooth = (prev, target, tau, rl) => {
+    if (!Number.isFinite(prev)) return Math.round(target);
+    const a = clamp(1 - Math.exp(-dt / (tau>0?tau:1)), 0, 1);
+    const x = prev + a*(target - prev);
+    return Math.round(clamp(x, prev - rl*dt, prev + rl*dt));
+  };
+
+  // Hent en gang
+  let devices = {};
+  try { devices = await Homey.devices.getDevices(); } catch {}
+
+  // Tidligere state til ændringsdetektion
+  const prevKeys = zones.flatMap(z => [
+    `_prev_SP_${z.name}`, `_prev_MO_${z.name}`, `_prev_CCT_${z.name}`,
+    `_prev_LUXF_${z.name}`, `_prev_ON_${z.name}`
+  ]);
+  const prevVals = await Promise.all(prevKeys.map(safeGet));
+  const prevMap = new Map();
+  for (let i=0,j=0;i<zones.length;i++) prevMap.set(zones[i].name, {
+    sp: safeNum(prevVals[j++]),
+    mo: safeNum(prevVals[j++]),
+    cct: safeNum(prevVals[j++]),
+    luxf: safeNum(prevVals[j++]),
+    on: prevVals[j++]
+  });
+
+  // Aggregater
+  const lines = [];
+  let sumLux=0, minLux=Infinity, maxLux=-Infinity;
+
+  for (const z of zones) {
+    const dev = devices[z.id]?.capabilitiesObj;
+    const luxRawVal = dev?.measure_luminance?.value;
+    const luxRaw = Number.isFinite(luxRawVal) ? luxRawVal : 0;
+
+    const p = prevMap.get(z.name);
+    const luxPrev = p?.luxf;
+    const lux     = Number.isFinite(luxPrev) ? (1 - LUX_IIR) * luxRaw + LUX_IIR * luxPrev : luxRaw;
+
+    sumLux += lux; if (lux < minLux) minLux = lux; if (lux > maxLux) maxLux = lux;
+
+    // 1) SP_raw – tre enkle perioder (dag/aften/nat)
+    let SP_raw_day = Math.max(z.spMin, z.spMin + (z.spBase - z.spMin) * nDay);
+    let SP_raw;
+    if (elevNow >= LOW_ELEV || isRising) {
+      // Dag eller morgen (stigende): brug dagskurve
+      SP_raw = SP_raw_day;
+    } else if (elevNow >= EVE_TO_NIGHT_ELEV) {
+      // Aften (madlavning): fast aftensetpunkt
+      SP_raw = z.spEve;
+    } else {
+      // Nat: fast natsetpunkt (hygge)
+      SP_raw = z.spNight;
+    }
+
+    // 2) MO_cap: dag→aften→nat (blød)
+    const dayCap=99, eveCap=z.eveningMaxMO, nightCap=z.nightMaxMO;
+    let MO_cap = dayCap;
+    if (!isRising && elevNow <= LOW_ELEV && elevNow >= -2) {
+      const t = clamp((LOW_ELEV - elevNow) / (LOW_ELEV - (-2)), 0, 1);
+      MO_cap = Math.round(dayCap*(1-t) + eveCap*t);
+    } else if (elevNow < -2) {
+      const t = clamp((-2 - elevNow) / (-2 - NIGHT_ELEV), 0, 1);
+      MO_cap = Math.round(eveCap*(1-t) + nightCap*t);
+    }
+
+    // 3) SP-cap: opnåelighed garanteres
+    const SP_cap = lux + 0.90 * (MO_cap * z.kLuxPerPct);
+    const SP_eff_target = Math.min(SP_raw, SP_cap);
+
+    // 4) CCT
+    const CCT_day = 5200;
+    let Tc_target = Math.round(2200 + nDay * (CCT_day - 2200));
+    if (elevNow < 0) Tc_target = Math.max(2000, Tc_target - Math.round(600 * clamp((-elevNow)/12, 0, 1)));
+
+    // 5) Hysterese
+    const hyst = Math.max(HYST_LX_MIN, HYST_LX_PC * SP_eff_target);
+    const shouldOn = lux < (SP_eff_target + hyst);
+
+    // 6) Glatning (mod tidligere)
+    const sp  = smooth(p?.sp,  SP_eff_target, TAU_SP,  RL_SP);
+    const mo  = smooth(p?.mo,  MO_cap,        TAU_SP,  RL_SP);
+    const cct = smooth(p?.cct, Tc_target,     TAU_CCT, RL_CCT);
+
+    // 7) Skriv kun ved ændring (reducerer IO/CPU)
+    await writeIfChanged(`SP_${z.name}`, sp, p?.sp, 0.5);
+    await writeIfChanged(`MO_${z.name}`, mo, p?.mo, 0.5);
+    await writeIfChanged(`CCT_${z.name}`, cct, p?.cct, 5);
+    await writeIfChanged(`HYST_STATE_${z.name}`, shouldOn, p?.on);
+    await writeIfChanged(`LUXF_${z.name}`, Math.round(lux), Math.round(p?.luxf||-999), 0);
+    // Ekstra (let)
+    await writeIfChanged(`LUX_RAW_${z.name}`, Math.round(luxRaw), Math.round(luxPrev||-999), 0);
+    await writeIfChanged(`KLPCT_${z.name}`, z.kLuxPerPct, await safeGet(`KLPCT_${z.name}`));
+
+    // Opdater "prev_*"
+    await safeSet(`_prev_SP_${z.name}`, sp);
+    await safeSet(`_prev_MO_${z.name}`, mo);
+    await safeSet(`_prev_CCT_${z.name}`, cct);
+    await safeSet(`_prev_LUXF_${z.name}`, lux);
+    await safeSet(`_prev_ON_${z.name}`, shouldOn);
+
+    // Log (let)
+    const iLux = Math.round(lux), iLuxR = Math.round(luxRaw);
+    lines.push(
+      `${z.name.padEnd(8)} | Lux:${String(iLuxR).padStart(4)} (${String(iLux).padStart(4)}) | ` +
+      `SP:${String(Math.round(sp)).padStart(4)} | MO:${String(Math.round(mo)).padStart(4)} | ` +
+      `CCT:${Math.round(cct)}K | ${shouldOn ? 'Tændt' : 'Slukket'}`
+    );
+  }
+
+  // Aggregater
+  const nZones = zones.length || 1;
+  const avgLux = Math.round(sumLux/nZones);
+  const minLuxR = Number.isFinite(minLux)?Math.round(minLux):0;
+  const maxLuxR = Number.isFinite(maxLux)?Math.round(maxLux):0;
+  const period = elevNow<NIGHT_ELEV?'Nat':elevNow<LOW_ELEV?(solarCache.isRising?'Morgen':'Aften'):'Dag';
+
+  // Skriv kun hvis ændret
+  await writeIfChanged('AvgLux', avgLux, await safeGet('AvgLux'));
+  await writeIfChanged('MinLux', minLuxR, await safeGet('MinLux'));
+  await writeIfChanged('MaxLux', maxLuxR, await safeGet('MaxLux'));
+  await writeIfChanged('Period', period, await safeGet('Period'));
+  await safeSet('LastRunTs', nowTs);
+
+  console.log(`🕒 ${clock} | Elev:${fmt2(elevNow)}° ${solarCache.isRising?'↗︎':'↘︎'} | Period:${period} | Avg:${avgLux} lx`);
+  console.log(lines.join('\n'));
+})();
